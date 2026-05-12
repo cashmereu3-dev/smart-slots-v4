@@ -1,0 +1,112 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Phase 3: Primitives
+    function isSignedIn() { return request.auth != null; }
+    function isAdmin() { return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)); }
+    function isOwner(businessId) {
+      return (isSignedIn() && 
+             get(/databases/$(database)/documents/businesses/$(businessId)).data.ownerId == request.auth.uid) || isAdmin();
+    }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isVerified() { return request.auth.token.email_verified == true; }
+
+    // Phase 4: Validation Helpers
+    function isValidBusiness(data) {
+      return data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
+             data.slug is string && data.slug.size() > 0 && data.slug.size() <= 50 &&
+             data.ownerId == request.auth.uid &&
+             data.subscription_status in ['trial', 'active', 'past_due', 'cancelled'];
+    }
+
+    function isValidService(data) {
+      return data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
+             data.price is number && data.price >= 0 &&
+             data.duration is int && data.duration > 0;
+    }
+
+    function isValidStaff(data) {
+      return data.name is string && data.name.size() > 0 && data.name.size() <= 100;
+    }
+
+    function isValidAppointment(data) {
+      return data.customerName is string && data.customerName.size() > 0 && data.customerName.size() <= 100 &&
+             data.customerPhone is string && data.customerPhone.size() > 0 && data.customerPhone.size() <= 20 &&
+             data.status in ['pending', 'confirmed', 'completed', 'no-show', 'cancelled'];
+    }
+
+    // Collection Rules
+
+    match /admins/{userId} {
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow write: if false; // Managed via Console or Admin SDK
+    }
+
+    match /businesses/{businessId} {
+      allow get: if existing().subscription_status != 'cancelled';
+      allow list: if false;
+      
+      allow create: if isSignedIn() && isVerified() && 
+                      isValidId(businessId) && 
+                      isValidBusiness(incoming()) &&
+                      incoming().createdAt == request.time &&
+                      incoming().subscription_status == 'trial';
+
+      allow update: if isSignedIn() && 
+                      isValidBusiness(incoming()) &&
+                      isOwner(businessId) && 
+                      incoming().ownerId == existing().ownerId &&
+                      incoming().createdAt == existing().createdAt &&
+                      incoming().updatedAt == request.time && (
+                        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'description', 'logoUrl', 'coverUrl', 'theme', 'updatedAt', 'address'])
+                      );
+    }
+
+    match /businesses/{businessId}/services/{serviceId} {
+      allow read: if get(/databases/$(database)/documents/businesses/$(businessId)).data.subscription_status != 'cancelled';
+      
+      allow create: if isSignedIn() && isValidId(serviceId) && isValidService(incoming()) && isOwner(businessId);
+      allow update: if isSignedIn() && isValidService(incoming()) && isOwner(businessId) &&
+                      incoming().diff(existing()).affectedKeys().hasOnly(['name', 'price', 'duration', 'isActive']);
+      allow delete: if isOwner(businessId);
+    }
+
+    match /businesses/{businessId}/staff/{staffId} {
+      allow read: if get(/databases/$(database)/documents/businesses/$(businessId)).data.subscription_status != 'cancelled';
+      
+      allow create: if isSignedIn() && isValidId(staffId) && isValidStaff(incoming()) && isOwner(businessId);
+      allow update: if isSignedIn() && isValidStaff(incoming()) && isOwner(businessId) &&
+                      incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'color', 'serviceIds', 'isActive']);
+      allow delete: if isOwner(businessId);
+    }
+
+    match /businesses/{businessId}/appointments/{appointmentId} {
+      allow create: if isValidId(appointmentId) && 
+                      isValidAppointment(incoming()) &&
+                      incoming().status == 'pending' &&
+                      get(/databases/$(database)/documents/businesses/$(businessId)).data.subscription_status != 'cancelled';
+
+      allow get: if isOwner(businessId);
+      allow list: if isOwner(businessId) && 
+                    // Secure query enforcement:
+                    resource.data.businessId == businessId;
+      
+      allow update: if isOwner(businessId) && 
+                      isValidAppointment(incoming()) &&
+                      incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+    }
+
+    match /businesses/{businessId}/payments/{paymentId} {
+      allow read: if isOwner(businessId);
+      allow write: if false; // System only
+    }
+  }
+}
